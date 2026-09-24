@@ -203,66 +203,44 @@ AUDIO_PID=$!
 log "📡 Starting cec-follower monitoring (with verbose, wall-clock timestamps, show-msgs, show-state) - Ctrl+C to stop"
 log "🎛️ Select 'Home Cinema' in VIERA Link and test volume/power!"
 
+# Ne pas logger chaque ligne : le pipe trop lent fait jeter des Vol±
+# (« events were lost ») pendant que le switch coupe l'entrée ~1 s / 10 s.
 cec-follower -d /dev/cec0 -v -w -m -s | while IFS= read -r line; do
     [[ -z "$line" ]] && continue
-    
-    log "EVENT: $line"
-    
-    # Detect User Control Pressed (0x44) for volume/mute/power buttons
-    if echo "$line" | grep -iq "user control pressed|0x44|user-rc-button|rc code pressed"; then
-        log "🎛️ TELECOMMANDE détectée ! (possible volume/mute/power)"
-    fi
-    
-    # Volume Up (volume-up or 0x41) - détecter sur la ligne suivante
-    if echo "$line" | grep -iq "ui-cmd: volume-up"; then
-        log "🔊 VOLUME UP Panasonic!"
-        amixer set Master 2%+ >/dev/null 2>&1  # Optional: local audio adjust if Raspberry Pi audio is in use
-        # OSD : cec-follower reporte déjà ~50. Ne pas renvoyer volume=2/3, ça fait lâcher le SAM.
-        notify_homebridge "volume" "up"
-    fi
-        
-    # Volume Down (volume-down or 0x42)
-    if echo "$line" | grep -iq "ui-cmd: volume-down"; then
-        log "🔉 VOLUME DOWN Panasonic!"
-        amixer set Master 2%- >/dev/null 2>&1
-        notify_homebridge "volume" "down"
-    fi
-        
-    # Mute (mute or 0x43)
-    if echo "$line" | grep -iq "ui-cmd: mute"; then
-        log "🔇 MUTE Panasonic!"
-        amixer set Master toggle >/dev/null 2>&1
-        notify_homebridge "mute" "toggle"
-    fi
-    
-    # Power-related User Control (expand if your remote sends these for power)
-    if echo "$line" | grep -iq "ui-cmd: power-on"; then
-        log "🔋 POWER ON/Toggle Panasonic! (via user control)"
-        notify_homebridge "power" "on"
-    fi
-    if echo "$line" | grep -iq "ui-cmd: power-off"; then
-        log "🛑 POWER OFF Panasonic! (via user control)"
-        notify_homebridge "power" "standby"
-    fi
-    
-    if echo "$line" | grep -Eiq "REQUEST_ARC_INITIATION|request-arc-initiation"; then
-        log "⛔ ARC ignoré (Pi HDMI 3, audio = optique). cec-follower abort, pas de cec-ctl."
-    fi
-    
-    # Log current volume after volume/mute change
-    if echo "$line" | grep -iq "volume|mute|0x41|0x42|0x43"; then
-        VOLUME=$(amixer get Master | grep -o '[0-9]\+%' | head -1 | sed 's/%//')
-        log "📶 Volume Panasonic: ${VOLUME}%"
-    fi
-    
-    # 0x70 = System Audio Mode Request, PAS un power on.
-    # REPORT_POWER_STATUS de l'Apple TV (Playback 1) n'est PAS un allumage ampli.
-    
-    # Standby broadcast TV (0x36)
-    if echo "$line" | grep -iq "STANDBY.*0x36"; then
-        log "🛑 STANDBY Panasonic!"
-        notify_homebridge "power" "standby"
-    fi
+    low="${line,,}"
+
+    case "$low" in
+        *"ui-cmd: volume-up"*)
+            log "🔊 VOLUME UP"
+            notify_homebridge "volume" "up"
+            ;;
+        *"ui-cmd: volume-down"*)
+            log "🔉 VOLUME DOWN"
+            notify_homebridge "volume" "down"
+            ;;
+        *"ui-cmd: mute"*)
+            log "🔇 MUTE"
+            notify_homebridge "mute" "toggle"
+            ;;
+        *"ui-cmd: power-on"*)
+            log "🔋 POWER ON"
+            notify_homebridge "power" "on"
+            ;;
+        *"ui-cmd: power-off"*)
+            log "🛑 POWER OFF"
+            notify_homebridge "power" "standby"
+            ;;
+        *"standby"*"0x36"*)
+            log "🛑 STANDBY"
+            notify_homebridge "power" "standby"
+            ;;
+        *"request_arc_initiation"*|*"request-arc-initiation"*)
+            log "⛔ ARC ignoré"
+            ;;
+        *"events were lost"*|*"pa: f.f.f.f"*)
+            log "EVENT: $line"
+            ;;
+    esac
 done
 
 # Nettoyer le processus de synchronisation
