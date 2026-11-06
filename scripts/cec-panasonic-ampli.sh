@@ -12,29 +12,21 @@ log() {
 notify_homebridge() {
     local action="$1"
     local value="$2"
-    local waited=0
-    
-    # Ne pas bloquer cec-follower si Homebridge n'a pas consommé le fichier
-    # (cas fréquent après réinstall : JSON restant ou plugin pas encore prêt)
-    while [ -f "/var/lib/homebridge/cec-to-homebridge.json" ] && [ -s "/var/lib/homebridge/cec-to-homebridge.json" ] && [ "$waited" -lt 20 ]; do
-        log "⏳ Waiting for Homebridge to process previous command... (${waited}/20)"
-        sleep 0.1
-        waited=$((waited + 1))
-    done
-    if [ "$waited" -ge 20 ]; then
-        log "⚠️ Homebridge n'a pas consommé cec-to-homebridge.json — overwrite"
-    fi
-    
-    # Créer le JSON de manière atomique pour éviter la corruption
+    local dir="/var/lib/homebridge/cec-inbox"
+    mkdir -p "$dir"
+    chown homebridge:homebridge "$dir"
+    chmod 775 "$dir"
+
+    # Un fichier par appui : le suivant n'écrase pas le précédent,
+    # et cec-follower n'attend pas que Homebridge ait lu.
+    local id
+    id="$(date +%s%N)-$$"
     local json_data="{\"action\":\"$action\",\"value\":\"$value\",\"timestamp\":$(date +%s)}"
-    echo "$json_data" > /var/lib/homebridge/cec-to-homebridge.json.tmp
-    
-    # Définir le propriétaire et les permissions pour Homebridge
-    chown homebridge:homebridge /var/lib/homebridge/cec-to-homebridge.json.tmp
-    chmod 666 /var/lib/homebridge/cec-to-homebridge.json.tmp
-    mv /var/lib/homebridge/cec-to-homebridge.json.tmp /var/lib/homebridge/cec-to-homebridge.json
-    log "📱 File created with owner homebridge:homebridge and permissions 666"
-    log "📱 Notified Homebridge: $action=$value (via /var/lib/homebridge/cec-to-homebridge.json)"
+    echo "$json_data" > "$dir/$id.tmp"
+    chown homebridge:homebridge "$dir/$id.tmp"
+    chmod 644 "$dir/$id.tmp"
+    mv "$dir/$id.tmp" "$dir/$id.json"
+    log "📱 Notified Homebridge: $action=$value"
 }
 
 report_cec_audio_status() {
@@ -205,9 +197,46 @@ log "🎛️ Select 'Home Cinema' in VIERA Link and test volume/power!"
 
 # Ne pas logger chaque ligne : le pipe trop lent fait jeter des Vol±
 # (« events were lost ») pendant que le switch coupe l'entrée ~1 s / 10 s.
+# from / tv_power restent dans cette boucle : le pwr-state est sur la ligne suivante.
+#
+# Musique sans écran : la télécommande TV met seulement la TV en veille, l'Apple TV
+# continue de jouer via l'extracteur Toslink. L'ampli ne suit cette veille.
+# La télécommande Apple envoie le Standby et le power-off de la TV en même temps :
+# là, l'ampli s'éteint.
+from=""
+tv_power=""
+playback_off=0
+
+amp_off_from_appletv() {
+    if [ "$playback_off" = 1 ]; then
+        return
+    fi
+    playback_off=1
+    tv_power=standby
+    log "🛑 $1"
+    notify_homebridge "power" "standby"
+}
+
+tv_standby_keep_amp() {
+    if [ "$tv_power" = standby ]; then
+        return
+    fi
+    tv_power=standby
+    log "🛑 TV veille (${from:-inconnu}) — ampli inchangé"
+}
+
 cec-follower -d /dev/cec0 -v -w -m -s | while IFS= read -r line; do
     [[ -z "$line" ]] && continue
     low="${line,,}"
+
+    case "$low" in
+        *"tv to all"*|*"tv to audio system"*)
+            from=tv
+            ;;
+        *"playback device"*)
+            from=playback
+            ;;
+    esac
 
     case "$low" in
         *"ui-cmd: volume-up"*)
@@ -223,16 +252,40 @@ cec-follower -d /dev/cec0 -v -w -m -s | while IFS= read -r line; do
             notify_homebridge "mute" "toggle"
             ;;
         *"ui-cmd: power-on"*)
+            playback_off=0
             log "🔋 POWER ON"
             notify_homebridge "power" "on"
             ;;
         *"ui-cmd: power-off"*)
-            log "🛑 POWER OFF"
-            notify_homebridge "power" "standby"
+            if [ "$from" = playback ]; then
+                amp_off_from_appletv "Apple TV power off — ampli off"
+            else
+                tv_standby_keep_amp
+            fi
             ;;
         *"standby"*"0x36"*)
-            log "🛑 STANDBY"
-            notify_homebridge "power" "standby"
+            if [ "$from" = playback ]; then
+                amp_off_from_appletv "Apple TV veille — ampli off"
+            else
+                tv_standby_keep_amp
+            fi
+            ;;
+        *"pwr-state: standby ("*|*"in transition on to standby"*)
+            if [ "$from" = playback ]; then
+                amp_off_from_appletv "Apple TV veille — ampli off"
+            elif [ "$from" = tv ]; then
+                tv_standby_keep_amp
+            fi
+            ;;
+        *"pwr-state: on ("*|*"in transition standby to on"*|*"active_source"*|*"set_stream_path"*|*"system_audio_mode_request"*)
+            # La Samsung ne broadcast pas « power on » avec sa télécommande.
+            # Après une veille, une reprise de source TV suffit. L'Apple TV est ignorée.
+            [ "$from" = tv ] || continue
+            [ "$tv_power" = on ] && continue
+            tv_power=on
+            playback_off=0
+            log "🔋 TV allumée"
+            notify_homebridge "power" "on"
             ;;
         *"request_arc_initiation"*|*"request-arc-initiation"*)
             log "⛔ ARC ignoré"

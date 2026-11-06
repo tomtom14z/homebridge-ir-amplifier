@@ -126,6 +126,19 @@
         },
         "required": ["commands"]
       },
+      "volume": {
+        "title": "Volume",
+        "type": "object",
+        "properties": {
+          "baseLevel": {
+            "title": "Niveau de base",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "À chaque allumage : attendre 3 s, lire l'afficheur, puis envoyer les impulsions jusqu'à ce niveau. Vide = ne rien envoyer."
+          }
+        }
+      },
       "volumeInit": {
         "title": "Volume Initialization",
         "type": "object",
@@ -202,6 +215,25 @@
               }
             },
             "required": ["host"]
+          },
+          "panel": {
+            "title": "Panneau téléphone",
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "title": "Page web",
+                "type": "boolean",
+                "default": true,
+                "description": "Ouvre une page sur le réseau local pour cadrer la photo et envoyer volume, source et power."
+              },
+              "port": {
+                "title": "Port",
+                "type": "integer",
+                "default": 8787,
+                "minimum": 1024,
+                "maximum": 65535
+              }
+            }
           },
           "ocr": {
             "title": "OCR Configuration (Optional)",

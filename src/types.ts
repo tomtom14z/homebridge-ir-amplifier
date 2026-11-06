@@ -49,6 +49,8 @@ export interface IRAmplifierConfig {
   volume?: {
     ampMin?: number;
     ampMax?: number;
+    /** Niveau afficheur visé au démarrage, après une lecture. Absent = ne pas y toucher. */
+    baseLevel?: number;
   };
   powerOnEnhancements?: {
     autoHDMI1: boolean;
@@ -58,6 +60,11 @@ export interface IRAmplifierConfig {
   };
   tplink: {
     host: string;
+  };
+  /** Page locale pour cadrer la photo et envoyer les touches IR depuis un téléphone. */
+  panel?: {
+    enabled?: boolean;
+    port?: number;
   };
   ocr?: {
     enabled?: boolean;

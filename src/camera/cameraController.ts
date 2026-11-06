@@ -41,6 +41,53 @@ export class CameraController {
     return join(this.snapshotDir, 'last.jpg');
   }
 
+  cropFilePath(): string {
+    return join(this.snapshotDir, 'crop.json');
+  }
+
+  volumeSnapshotPath(): string {
+    return join(this.snapshotDir, 'volume.jpg');
+  }
+
+  /**
+   * One still as soon as the sensor is ready. Used to catch the volume
+   * recall screen, which only stays up for about 1.5s.
+   */
+  async captureImmediate(output = this.lastSnapshotPath()): Promise<{ path: string; finishedAt: number } | null> {
+    if (Date.now() < this.cameraRetryAfter) {
+      return null;
+    }
+
+    try {
+      if (this.backend === 'http') {
+        const buffer = await this.captureHttp();
+        if (!buffer) {
+          return null;
+        }
+        this.ensureSnapshotDir();
+        writeFileSync(output, buffer);
+        if (output === this.lastSnapshotPath()) {
+          this.saveDebugSnapshots(buffer);
+        }
+        return { path: output, finishedAt: Date.now() };
+      }
+
+      const binary = await this.resolveStillBinary();
+      if (!binary) {
+        return null;
+      }
+      this.ensureSnapshotDir();
+      await execFileAsync(binary, this.buildStillArgs(binary, output, true), { timeout: 8000 });
+      if (!existsSync(output)) {
+        return null;
+      }
+      return { path: output, finishedAt: Date.now() };
+    } catch (error) {
+      this.handleCaptureError(error);
+      return null;
+    }
+  }
+
   async capture(): Promise<Buffer | null> {
     if (Date.now() < this.cameraRetryAfter) {
       return null;
@@ -80,6 +127,11 @@ export class CameraController {
       return;
     }
 
+    if (/in use by another process/i.test(text)) {
+      this.log.warn('[CAMERA] Capteur déjà occupé, capture ignorée');
+      return;
+    }
+
     this.log.error('[CAMERA] Capture failed:', error);
   }
 
@@ -106,7 +158,7 @@ export class CameraController {
 
     this.ensureSnapshotDir();
     const output = this.lastSnapshotPath();
-    const args = this.buildStillArgs(binary, output);
+    const args = this.buildStillArgs(binary, output, false);
 
     this.log.info(`[CAMERA] Capturing with ${binary} ${args.join(' ')}`);
     await execFileAsync(binary, args, { timeout: 15000 });
@@ -119,11 +171,11 @@ export class CameraController {
     return readFileSync(output);
   }
 
-  private buildStillArgs(binary: string, output: string): string[] {
+  private buildStillArgs(binary: string, output: string, immediate: boolean): string[] {
     const roi = this.roiToString();
     if (binary === 'raspistill') {
       return [
-        '-n', '-t', '1000',
+        '-n', '-t', immediate ? '1' : '1000',
         '-w', String(this.width),
         '-h', String(this.height),
         '-q', '92',
@@ -133,7 +185,7 @@ export class CameraController {
     }
     return [
       '--nopreview',
-      '--timeout', '1000',
+      ...(immediate ? ['--immediate'] : ['--timeout', '1000']),
       '--width', String(this.width),
       '--height', String(this.height),
       '--quality', '92',

@@ -4,7 +4,6 @@ import { TPLinkController } from './tplinkController';
 import { OCRController, OCRResult } from './ocrController';
 import { AmplifierState } from './state/amplifierState';
 import { IrBackend } from './ir/irBackend';
-import { initializeVolume, getStartupVolume } from './ir/volumeInit';
 import {
   getTPLinkPowerOnDelay,
   isAutoHDMI1Enabled,
@@ -12,6 +11,7 @@ import {
 } from './config/powerOn';
 import { writeCecAudioStatus } from './cec/audioStatus';
 import { IRAmplifierConfig } from './types';
+import { startControlPanel } from './panel/panelServer';
 
 export class IRAmplifierAccessory {
   private service: Service;
@@ -25,6 +25,16 @@ export class IRAmplifierAccessory {
   private pendingStateChange = false;
   private lastStateChangeTime = 0;
   private stateChangeTimeout: NodeJS.Timeout | null = null;
+  // Passé 1,5 s, la première touche ne fait que réafficher le niveau.
+  // 200 ms de silence après chaque trame : le silence déjà présent dans le code (~100 ms)
+  // ne suffit pas, le Sony ne compte pas le cran. Un second message CEC ~75 ms plus tard
+  // est le même appui renvoyé par l'Apple TV et la TV.
+  private lastVolumeIrAt = 0;
+  private readonly volumeScreenMs = 1500;
+  private readonly volumeRecallGapMs = 200;
+  private lastVolumeAcceptedAt = 0;
+  private lastVolumeAcceptedDir: 'up' | 'down' | null = null;
+  private readonly volumeEchoMs = 150;
 
   constructor(
     private readonly platform: IRAmplifierPlatform,
@@ -78,6 +88,7 @@ export class IRAmplifierAccessory {
 
     this.initializeMonitoring();
     this.initializeCECCallbacks();
+    this.startControlPanel();
   }
 
   private log: Logger;
@@ -135,14 +146,6 @@ export class IRAmplifierAccessory {
         // Programmer une vérification différée de l'état TP-Link
         this.scheduleStateVerification(boolValue);
         
-        // Si on allume l'amplificateur, initialiser le volume
-        if (boolValue) {
-          this.log.info('Amplifier power ON - starting volume initialization...');
-          // Attendre un peu que l'amplificateur s'allume avant d'initialiser le volume
-          setTimeout(() => {
-            this.initializeVolumeAfterPowerOn();
-          }, 3000); // 3 secondes après l'allumage
-        }
       } else {
         this.log.error('Failed to send IR command');
         // Remettre l'état précédent en cas d'échec
@@ -277,21 +280,21 @@ export class IRAmplifierAccessory {
     this.log.info('Syncing volume from', this.state.getEstimatedVolume(), 'to', this.state.getRequestedVolume());
 
     try {
-      const difference = this.state.getRequestedVolume() - this.state.getEstimatedVolume();
-      const steps = Math.abs(difference);
-      
-      for (let i = 0; i < steps; i++) {
-        if (difference > 0) {
-          await this.ir.send('volumeUp');
-          this.state.adjustEstimatedVolume(1);
-        } else {
-          await this.ir.send('volumeDown');
-          this.state.adjustEstimatedVolume(-1);
+      let guard = 0;
+      while (guard < 80) {
+        const difference = this.state.getRequestedVolume() - this.state.getEstimatedVolume();
+        if (difference === 0) {
+          break;
         }
-        
+        guard += 1;
+        const command = difference > 0 ? 'volumeUp' : 'volumeDown';
+        const sent = await this.sendVolumeStep(command);
+        if (!sent) {
+          break;
+        }
+        this.state.adjustEstimatedVolume(difference > 0 ? 1 : -1);
         this.publishVolume();
         this.ocrController.scheduleAfterVolumeBurst();
-        
         await new Promise(resolve => setTimeout(resolve, 200));
       }
       
@@ -338,7 +341,7 @@ export class IRAmplifierAccessory {
       this.log.debug('TP-Link inUse:', inUse, 'Accessory state:', this.state.isOn());
       this.log.debug('Pending state change:', this.pendingStateChange);
       
-      if (inUse !== this.state.isOn()) {
+        if (inUse !== this.state.isOn()) {
         this.log.info('TP-Link: Power state changed:', this.state.isOn(), '→', inUse);
         
         // Ne pas interférer si un changement d'état est en cours
@@ -350,6 +353,11 @@ export class IRAmplifierAccessory {
         this.state.setPowerOn(inUse, 'hs110');
         this.publishPower();
         this.log.info('TP-Link: Updated HomeKit power state to:', this.state.isOn());
+        if (inUse) {
+          this.scheduleBaseLevel(true);
+        } else {
+          this.baseLevelSettled = false;
+        }
         
         // Délai avant de synchroniser CEC pour éviter les conflits
         await new Promise(resolve => setTimeout(resolve, 1000));
@@ -443,6 +451,9 @@ export class IRAmplifierAccessory {
       await this.getVolume();
       
       this.log.info('State synchronization completed - Accessory:', this.state.isOn(), 'TP-Link:', tpLinkState, 'CEC: external service');
+      if (tpLinkState) {
+        this.scheduleBaseLevel();
+      }
     } catch (error) {
       this.log.error('Error during state synchronization:', error);
     }
@@ -457,89 +468,84 @@ export class IRAmplifierAccessory {
   }
 
   private startExternalCECWatcher() {
-    // Surveiller le fichier de communication avec le service CEC externe
     const fs = require('fs');
-    const path = '/var/lib/homebridge/cec-to-homebridge.json';
-    
+    const inbox = '/var/lib/homebridge/cec-inbox';
     this.log.info('Starting external CEC service watcher...');
-    
+
     const watcher = setInterval(() => {
       try {
-        if (fs.existsSync(path)) {
-          const data = fs.readFileSync(path, 'utf8').trim();
-          
-          // Vérifier que le fichier n'est pas vide
-          if (!data) {
-            return; // Fichier vide, ignorer
-          }
-          
-          // Vérifier que c'est du JSON valide
+        if (!fs.existsSync(inbox)) {
+          return;
+        }
+        const names = fs.readdirSync(inbox)
+          .filter((name: string) => name.endsWith('.json'))
+          .sort();
+        for (const name of names) {
+          const file = `${inbox}/${name}`;
           let command;
           try {
-            command = JSON.parse(data);
+            command = JSON.parse(fs.readFileSync(file, 'utf8'));
           } catch (jsonError: any) {
-            this.log.warn('CEC: Invalid JSON in communication file:', jsonError.message);
-            this.log.debug('CEC: Raw data:', data);
-            return; // JSON invalide, ignorer
-          }
-          
-          // Vérifier que la commande a la structure attendue
-          if (!command.action || !command.value) {
-            this.log.warn('CEC: Invalid command structure:', command);
-            return; // Structure invalide, ignorer
-          }
-          
-          this.log.info('CEC: Command received from external CEC service:', command);
-          
-          switch (command.action) {
-            case 'power':
-              if (command.value === 'on') {
-                this.log.info('CEC: Power ON from external service');
-                void this.handleCECPowerOn();
-              } else if (command.value === 'off' || command.value === 'standby') {
-                this.log.info('CEC: Power OFF/STANDBY from external service');
-                void this.handleCECPowerOff();
-              }
-              break;
-              
-            case 'volume':
-              if (command.value === 'up') {
-                this.log.info('CEC: Volume UP from external service');
-                this.enqueueIr(() => this.handleCECVolumeUp());
-              } else if (command.value === 'down') {
-                this.log.info('CEC: Volume DOWN from external service');
-                this.enqueueIr(() => this.handleCECVolumeDown());
-              }
-              break;
-              
-            case 'mute':
-              this.log.info('CEC: Mute toggle from external service');
-              this.enqueueIr(() => this.handleCECMuteToggle());
-              break;
-          }
-          
-          // Vider le fichier après traitement (plus fiable que la suppression)
-          try {
-            fs.writeFileSync(path, '');
-            this.log.debug('CEC: Communication file cleared');
-          } catch (clearError: any) {
-            this.log.warn('CEC: Could not clear communication file:', clearError.message);
-            // Essayer de supprimer en dernier recours
+            this.log.warn('CEC: JSON illisible, fichier ignoré:', jsonError.message);
             try {
-              fs.unlinkSync(path);
-              this.log.debug('CEC: Communication file deleted');
-            } catch (unlinkError: any) {
-              this.log.warn('CEC: Could not delete communication file (will be overwritten on next command):', unlinkError.message);
+              fs.unlinkSync(file);
+            } catch {
+              // relu au prochain passage
             }
+            continue;
           }
+          try {
+            fs.unlinkSync(file);
+          } catch (unlinkError: any) {
+            this.log.warn('CEC: Impossible de retirer la commande:', unlinkError.message);
+            continue;
+          }
+          this.dispatchCecCommand(command);
         }
       } catch (error) {
         this.log.error('CEC: Error reading external CEC service file:', error);
       }
-    }, 100); // Vérifier toutes les 100ms
-    
-    // Stocker le watcher pour le nettoyage
+    }, 40);
+
     this.externalCECWatcher = watcher;
+  }
+
+  private dispatchCecCommand(command: { action?: string; value?: string }): void {
+    if (!command.action || !command.value) {
+      this.log.warn('CEC: Invalid command structure:', command);
+      return;
+    }
+
+    this.log.info('CEC: Command received from external CEC service:', command);
+    switch (command.action) {
+      case 'power':
+        if (command.value === 'on') {
+          this.log.info('CEC: Power ON from external service');
+          void this.handleCECPowerOn();
+        } else if (command.value === 'off' || command.value === 'standby') {
+          this.log.info('CEC: Power OFF/STANDBY from external service');
+          void this.handleCECPowerOff();
+        }
+        break;
+      case 'volume':
+        if (command.value === 'up' || command.value === 'down') {
+          if (!this.acceptVolumePress(command.value)) {
+            break;
+          }
+          if (command.value === 'up') {
+            this.log.info('CEC: Volume UP from external service');
+            this.enqueueIr(() => this.handleCECVolumeUp());
+          } else {
+            this.log.info('CEC: Volume DOWN from external service');
+            this.enqueueIr(() => this.handleCECVolumeDown());
+          }
+        }
+        break;
+      case 'mute':
+        this.log.info('CEC: Mute toggle from external service');
+        this.enqueueIr(() => this.handleCECMuteToggle());
+        break;
+    }
   }
 
   private externalCECWatcher: NodeJS.Timeout | null = null;
@@ -597,10 +603,6 @@ export class IRAmplifierAccessory {
       this.publishPower();
       this.log.info('CEC: Updated HomeKit power state to:', this.state.isOn());
       
-        if (this.state.isOn()) {
-          this.log.info('CEC: Amplifier is now ON - starting volume initialization...');
-          await this.initializeVolumeAfterPowerOn();
-        }
     } else {
       this.log.error('CEC: Failed to send power ON command');
     }
@@ -640,20 +642,215 @@ export class IRAmplifierAccessory {
     }
   }
 
+  private baseLevelSettled = false;
+  private baseAlignInFlight = false;
   private irQueue: Promise<void> = Promise.resolve();
 
-  private enqueueIr(task: () => Promise<void>): void {
-    this.irQueue = this.irQueue.then(task).catch((error) => {
+  private enqueueIr<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.irQueue.then(task);
+    this.irQueue = run.then(() => undefined, (error) => {
       this.log.error('IR queue error:', error);
     });
+    return run;
+  }
+
+  private startControlPanel(): void {
+    if (this.pluginConfig.panel?.enabled === false) {
+      return;
+    }
+    const port = this.pluginConfig.panel?.port ?? 8787;
+    startControlPanel({
+      port,
+      log: this.log,
+      snapshotPath: () => this.ocrController.snapshotPath(),
+      capture: async () => (await this.ocrController.captureForRecall())?.path ?? null,
+      readCrop: () => this.ocrController.readCrop(),
+      writeCrop: (crop) => this.ocrController.writeCrop(crop),
+      suggestCrop: (imagePath) => this.ocrController.suggestCrop(imagePath),
+      volumeSnapshotPath: () => this.ocrController.volumeSnapshotPath(),
+      readDigit: (crop) => this.enqueueIr(async () => {
+        this.log.info('[PANEL] Lecture : une impulsion pour afficher le volume');
+        const shot = this.ocrController.captureVolumeFrame();
+        await new Promise(resolve => setTimeout(resolve, 900));
+        const recallAt = Date.now();
+        const sent = await this.ir.send('volumeDown');
+        if (sent) {
+          this.lastVolumeIrAt = Date.now();
+        }
+        const frame = await shot;
+        if (!sent) {
+          throw new Error('Impulsion volume non envoyée');
+        }
+        if (!frame || frame.finishedAt < recallAt + 40) {
+          return { volume: null, reason: 'Photo trop tôt, le volume n’était pas encore affiché' };
+        }
+        const volume = await this.ocrController.readDisplayedVolume(frame.path, crop);
+        return {
+          volume,
+          reason: volume === null ? 'VOLUME affiché, chiffre illisible' : undefined,
+        };
+      }),
+      volume: (direction) => this.enqueueIr(() => (
+        direction === 'up' ? this.handleCECVolumeUp() : this.handleCECVolumeDown()
+      )),
+      source: () => this.enqueueIr(async () => {
+        const sent = await this.ir.send('source');
+        if (!sent) {
+          throw new Error('Touche source non envoyée');
+        }
+        this.log.info('[PANEL] Source envoyée');
+      }),
+      power: () => this.enqueueIr(async () => {
+        const on = await this.tplinkController.getInUseState().catch(() => this.state.isOn());
+        await this.setPowerState(!on);
+      }),
+      status: () => ({
+        volume: this.state.getEstimatedVolume(),
+        power: this.state.isOn(),
+      }),
+    });
+  }
+
+  private acceptVolumePress(direction: 'up' | 'down'): boolean {
+    const now = Date.now();
+    const since = now - this.lastVolumeAcceptedAt;
+    if (this.lastVolumeAcceptedDir === direction && since < this.volumeEchoMs) {
+      this.log.info(`[CEC] Volume ${direction} renvoyé à ${since} ms — ignoré`);
+      return false;
+    }
+    this.lastVolumeAcceptedDir = direction;
+    this.lastVolumeAcceptedAt = now;
+    return true;
+  }
+
+  private async waitVolumeGap(): Promise<void> {
+    const wait = this.volumeRecallGapMs - (Date.now() - this.lastVolumeIrAt);
+    if (this.lastVolumeIrAt !== 0 && wait > 0) {
+      await new Promise(resolve => setTimeout(resolve, wait));
+    }
+  }
+
+  private async sendVolumeStep(command: 'volumeUp' | 'volumeDown'): Promise<boolean> {
+    const idle = Date.now() - this.lastVolumeIrAt > this.volumeScreenMs;
+    if (idle) {
+      this.log.info('[IR] Plus de 1,5 s — double impulsion');
+      const recall = await this.ir.send(command);
+      if (!recall) {
+        return false;
+      }
+      this.lastVolumeIrAt = Date.now();
+      await new Promise(resolve => setTimeout(resolve, this.volumeRecallGapMs));
+    } else {
+      await this.waitVolumeGap();
+    }
+
+    const success = await this.ir.send(command);
+    if (success) {
+      this.lastVolumeIrAt = Date.now();
+    }
+    return success;
+  }
+
+  private scheduleBaseLevel(afterPowerOn = false): void {
+    const base = this.pluginConfig.volume?.baseLevel;
+    if (typeof base !== 'number' || this.baseLevelSettled) {
+      return;
+    }
+    this.enqueueIr(async () => {
+      if (afterPowerOn) {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+      }
+      await this.alignToBaseLevel(Math.round(base));
+    });
+  }
+
+  /**
+   * One recall pulse shows the current level. Move only by the difference
+   * to volume.baseLevel. A failed read sends nothing.
+   */
+  private async alignToBaseLevel(base: number): Promise<void> {
+    if (this.baseLevelSettled || this.baseAlignInFlight) {
+      return;
+    }
+    if (!this.ocrController.canReadVolume()) {
+      this.log.info('[VOLUME] Pas de caméra, niveau de base ignoré');
+      return;
+    }
+
+    this.baseAlignInFlight = true;
+    try {
+      const on = await this.tplinkController.getInUseState().catch(() => false);
+      if (!on) {
+        this.log.info('[VOLUME] Ampli éteint, niveau de base reporté');
+        return;
+      }
+
+      this.log.info(`[VOLUME] Lecture de l'afficheur, cible ${base}`);
+      const shot = this.ocrController.captureVolumeFrame();
+      await new Promise(resolve => setTimeout(resolve, 900));
+      const recallAt = Date.now();
+      const recall = await this.ir.send('volumeDown');
+      if (!recall) {
+        await shot;
+        return;
+      }
+      this.lastVolumeIrAt = Date.now();
+      const frame = await shot;
+      if (!frame || frame.finishedAt < recallAt + 40) {
+        this.log.warn('[VOLUME] Photo trop tôt, niveau de base non appliqué');
+        return;
+      }
+
+      const shown = await this.ocrController.readDisplayedVolume(frame.path);
+      if (shown === null) {
+        this.log.warn('[VOLUME] Afficheur illisible, niveau de base non appliqué');
+        return;
+      }
+
+      this.state.confirmVolume(shown, 0.85);
+      this.publishVolume(true);
+      const steps = Math.abs(base - shown);
+      if (steps === 0) {
+        this.log.info(`[VOLUME] Déjà au niveau de base ${base}`);
+        this.baseLevelSettled = true;
+        return;
+      }
+      if (steps > 80) {
+        this.log.warn(`[VOLUME] Écart ${shown} → ${base} trop grand, rien envoyé`);
+        return;
+      }
+
+      const command = base > shown ? 'volumeUp' : 'volumeDown';
+      this.log.info(`[VOLUME] ${shown} → ${base} en ${steps} pas`);
+      for (let i = 0; i < steps; i++) {
+        if (Date.now() - this.lastVolumeIrAt > this.volumeScreenMs) {
+          const wake = await this.ir.send(command);
+          if (!wake) {
+            return;
+          }
+          this.lastVolumeIrAt = Date.now();
+        }
+        await this.waitVolumeGap();
+        const sent = await this.ir.send(command);
+        if (!sent) {
+          return;
+        }
+        this.lastVolumeIrAt = Date.now();
+        this.state.adjustEstimatedVolume(command === 'volumeUp' ? 1 : -1);
+        this.publishVolume(true);
+      }
+      this.baseLevelSettled = true;
+      this.log.info('[VOLUME] Niveau de base atteint:', this.state.getEstimatedVolume());
+    } finally {
+      this.baseAlignInFlight = false;
+    }
   }
 
   private async handleCECVolumeUp() {
     this.log.info('CEC: Volume UP requested - sending IR volume up command');
-    
-    // Envoyer directement la commande IR (les callbacks onSet ne sont pas déclenchés depuis le code)
-    const success = await this.ir.send('volumeUp');
-    
+
+    const success = await this.sendVolumeStep('volumeUp');
+
     if (success) {
       this.state.setMuted(false);
       this.state.adjustEstimatedVolume(1);
@@ -667,10 +864,9 @@ export class IRAmplifierAccessory {
 
   private async handleCECVolumeDown() {
     this.log.info('CEC: Volume DOWN requested - sending IR volume down command');
-    
-    // Envoyer directement la commande IR (les callbacks onSet ne sont pas déclenchés depuis le code)
-    const success = await this.ir.send('volumeDown');
-    
+
+    const success = await this.sendVolumeStep('volumeDown');
+
     if (success) {
       this.state.setMuted(false);
       this.state.adjustEstimatedVolume(-1);
@@ -726,33 +922,6 @@ export class IRAmplifierAccessory {
       
     } catch (error) {
       this.log.error('CEC: Error writing state to CEC communication file:', error);
-    }
-  }
-
-  /**
-   * Initialize volume after amplifier power on
-   * This ensures the virtual volume matches the physical amplifier volume
-   */
-  private async initializeVolumeAfterPowerOn() {
-    try {
-      this.log.info('Starting volume initialization after power on...');
-      
-      // Appeler la méthode d'initialisation du volume du BroadlinkController
-      const success = await initializeVolume(this.ir, this.pluginConfig, this.log);
-      
-      if (success) {
-        this.log.info('Volume initialization completed successfully');
-        
-        const startupVolume = getStartupVolume(this.pluginConfig);
-        this.state.setEstimatedVolume(startupVolume, 'startup');
-        this.publishVolume(false);
-        this.log.info(`HomeKit volume updated to startup volume: ${startupVolume}%`);
-        this.ocrController.scheduleAfterVolumeBurst();
-      } else {
-        this.log.error('Volume initialization failed');
-      }
-    } catch (error) {
-      this.log.error('Error during volume initialization:', error);
     }
   }
 

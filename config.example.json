@@ -19,8 +19,11 @@
           "mute": "2600500000012e..."
         }
       },
+      "volume": {
+        "baseLevel": 7
+      },
       "volumeInit": {
-        "enabled": true,
+        "enabled": false,
         "maxVolumeSteps": 50,
         "startupVolume": 7,
         "delayBetweenSteps": 200
@@ -32,6 +35,10 @@
       },
       "tplink": {
         "host": "192.168.1.101"
+      },
+      "panel": {
+        "enabled": true,
+        "port": 8787
       },
       "ocr": {
         "enabled": false,
