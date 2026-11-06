@@ -11,7 +11,11 @@ export type IrCommandName =
   | 'down'
   | 'left'
   | 'right'
-  | 'enter';
+  | 'enter'
+  | 'soundField'
+  | 'inputNext'
+  | 'setup'
+  | 'clear';
 
 export const IR_COMMAND_LOG_NAMES: Record<IrCommandName, string> = {
   power: 'POWER',
@@ -27,4 +31,8 @@ export const IR_COMMAND_LOG_NAMES: Record<IrCommandName, string> = {
   left: 'LEFT',
   right: 'RIGHT',
   enter: 'ENTER',
+  soundField: 'SOUND_FIELD',
+  inputNext: 'INPUT_NEXT',
+  setup: 'SETUP',
+  clear: 'CLEAR',
 };

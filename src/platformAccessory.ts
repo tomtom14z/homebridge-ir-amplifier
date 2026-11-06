@@ -11,7 +11,10 @@ import {
 } from './config/powerOn';
 import { writeCecAudioStatus } from './cec/audioStatus';
 import { IRAmplifierConfig } from './types';
-import { startControlPanel } from './panel/panelServer';
+import { startControlPanel, PanelSnapshot } from './panel/panelServer';
+import { readDisplayLabels } from './amp/labelReader';
+import { DisplayReading } from './amp/displayLabels';
+import { Goal, GuideKey, runGuide } from './amp/guide';
 
 export class IRAmplifierAccessory {
   private service: Service;
@@ -668,6 +671,7 @@ export class IRAmplifierAccessory {
       writeCrop: (crop) => this.ocrController.writeCrop(crop),
       suggestCrop: (imagePath) => this.ocrController.suggestCrop(imagePath),
       volumeSnapshotPath: () => this.ocrController.volumeSnapshotPath(),
+      guideSnapshotPath: () => this.ocrController.guideSnapshotPath(),
       readDigit: (crop) => this.enqueueIr(async () => {
         this.log.info('[PANEL] Lecture : une impulsion pour afficher le volume');
         const shot = this.ocrController.captureVolumeFrame();
@@ -708,7 +712,70 @@ export class IRAmplifierAccessory {
         volume: this.state.getEstimatedVolume(),
         power: this.state.isOn(),
       }),
+      readDisplay: () => this.enqueueIr(async () => {
+        const reading = await this.readGuideDisplay();
+        const recognized = !!reading && reading.labels.length > 0;
+        return this.panelSnapshot(
+          recognized,
+          recognized ? 'Afficheur lu.' : 'Afficheur non reconnu.',
+          reading,
+        );
+      }),
+      video2: () => this.enqueueIr(() => this.runGuideGoal({ kind: 'video2' })),
+      mode: (mode) => this.enqueueIr(() => this.runGuideGoal({ kind: 'mode', mode })),
+      level: (parameter, direction) => this.enqueueIr(() => this.runGuideGoal({
+        kind: 'level',
+        parameter,
+        direction,
+      })),
     });
+  }
+
+  private panelSnapshot(ok: boolean, message: string, reading: DisplayReading | null): PanelSnapshot {
+    return {
+      ok,
+      message,
+      reading,
+      volume: this.state.getEstimatedVolume(),
+      power: this.state.isOn(),
+    };
+  }
+
+  private async readGuideDisplay(): Promise<DisplayReading | null> {
+    try {
+      const frame = await this.ocrController.captureGuideFrame();
+      if (!frame) {
+        return null;
+      }
+      return await readDisplayLabels(frame.path, this.log);
+    } catch (error) {
+      this.log.error('[GUIDE] Lecture impossible:', error);
+      return null;
+    }
+  }
+
+  private async runGuideGoal(goal: Goal): Promise<PanelSnapshot> {
+    const keys: Record<GuideKey, 'inputNext' | 'soundField' | 'menu' | 'up' | 'down' | 'left' | 'right'> = {
+      inputNext: 'inputNext',
+      soundField: 'soundField',
+      menu: 'menu',
+      up: 'up',
+      down: 'down',
+      left: 'left',
+      right: 'right',
+    };
+    const outcome = await runGuide({
+      goal,
+      read: () => this.readGuideDisplay(),
+      press: async (key) => {
+        const sent = await this.ir.send(keys[key]);
+        if (sent) {
+          this.log.info(`[GUIDE] ${key}`);
+        }
+        return sent;
+      },
+    });
+    return this.panelSnapshot(outcome.ok, outcome.message, outcome.reading);
   }
 
   private acceptVolumePress(direction: 'up' | 'down'): boolean {

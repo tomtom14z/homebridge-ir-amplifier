@@ -105,6 +105,7 @@ def main():
     parser.add_argument("source")
     parser.add_argument("dest")
     parser.add_argument("--rotate", type=int, default=90)
+    parser.add_argument("--upsample", type=int, default=1)
     args = parser.parse_args()
 
     image = Image.open(args.source)
@@ -117,6 +118,11 @@ def main():
     cropped = image.crop((x0, y0, x1, y1))
     if args.rotate % 360:
         cropped = cropped.rotate(args.rotate, expand=True)
+    if args.upsample > 1:
+        cropped = cropped.resize(
+            (cropped.size[0] * args.upsample, cropped.size[1] * args.upsample),
+            Image.NEAREST,
+        )
     cropped.save(args.dest, quality=95)
     print(f"crop {x0} {y0} {x1 - x0} {y1 - y0} -> {cropped.size[0]}x{cropped.size[1]}")
     return 0

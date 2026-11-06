@@ -14,6 +14,10 @@ export interface IrCommandsConfig {
   left?: string;
   right?: string;
   enter?: string;
+  soundField?: string;
+  inputNext?: string;
+  setup?: string;
+  clear?: string;
 }
 
 export interface GpioIrConfig {

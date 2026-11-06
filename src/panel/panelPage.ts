@@ -16,6 +16,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
     padding: 12px 12px calc(16px + env(safe-area-inset-bottom));
   }
   h1 { font-size: 22px; margin: 4px 0 8px; }
+  a { color: #ffcc33; }
   p { margin: 8px 0; color: #c8c8c8; }
   #stage {
     position: relative;
@@ -66,6 +67,7 @@ export const PANEL_HTML = `<!DOCTYPE html>
 </head>
 <body>
   <h1>Ampli</h1>
+  <p><a href="/controle">Écran de contrôle</a></p>
   <p>Encadrez la vitre sombre, chiffres compris. Cette photo sert au cadre. Lire le chiffre en prend une autre, après une impulsion volume.</p>
   <div id="stage">
     <img id="photo" alt="Afficheur">

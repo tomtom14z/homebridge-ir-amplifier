@@ -49,6 +49,10 @@ export class CameraController {
     return join(this.snapshotDir, 'volume.jpg');
   }
 
+  guideSnapshotPath(): string {
+    return join(this.snapshotDir, 'guide.jpg');
+  }
+
   /**
    * One still as soon as the sensor is ready. Used to catch the volume
    * recall screen, which only stays up for about 1.5s.

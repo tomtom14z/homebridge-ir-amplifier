@@ -3,7 +3,17 @@ import { existsSync, readFileSync } from 'fs';
 import { networkInterfaces } from 'os';
 import { Logger } from 'homebridge';
 import { CameraRoi } from '../types';
+import { isLevelParam, isListenMode } from '../amp/guide';
 import { PANEL_HTML } from './panelPage';
+import { CONTROL_HTML } from './controlPage';
+
+export interface PanelSnapshot {
+  ok: boolean;
+  message: string;
+  reading: { raw: string; labels: string[] } | null;
+  volume: number;
+  power: boolean;
+}
 
 export interface PanelControls {
   port: number;
@@ -14,7 +24,12 @@ export interface PanelControls {
   writeCrop: (crop: CameraRoi) => void;
   suggestCrop: (imagePath: string) => Promise<CameraRoi | null>;
   volumeSnapshotPath: () => string | null;
+  guideSnapshotPath: () => string | null;
   readDigit: (crop: CameraRoi) => Promise<{ volume: number | null; reason?: string }>;
+  readDisplay: () => Promise<PanelSnapshot>;
+  video2: () => Promise<PanelSnapshot>;
+  mode: (mode: 'movie' | 'music' | 'stereo') => Promise<PanelSnapshot>;
+  level: (parameter: 'front' | 'center' | 'rear' | 'sub' | 'rearBalance', direction: 'down' | 'up') => Promise<PanelSnapshot>;
   volume: (direction: 'up' | 'down') => Promise<void>;
   source: () => Promise<void>;
   power: () => Promise<void>;
@@ -56,8 +71,18 @@ async function handle(
     return;
   }
 
-  if (method === 'GET' && (path === '/photo.jpg' || path === '/volume.jpg')) {
-    const photo = path === '/volume.jpg' ? controls.volumeSnapshotPath() : controls.snapshotPath();
+  if (method === 'GET' && path === '/controle') {
+    response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    response.end(CONTROL_HTML);
+    return;
+  }
+
+  if (method === 'GET' && (path === '/photo.jpg' || path === '/volume.jpg' || path === '/guide.jpg')) {
+    const photo = path === '/volume.jpg'
+      ? controls.volumeSnapshotPath()
+      : path === '/guide.jpg'
+        ? controls.guideSnapshotPath()
+        : controls.snapshotPath();
     if (!photo || !existsSync(photo)) {
       sendJson(response, 404, { error: 'Pas encore de photo' });
       return;
@@ -160,6 +185,35 @@ async function handle(
   if (path === '/api/power') {
     await controls.power();
     sendJson(response, 200, { ok: true, ...controls.status() });
+    return;
+  }
+
+  if (path === '/api/control/read') {
+    sendJson(response, 200, await controls.readDisplay());
+    return;
+  }
+
+  if (path === '/api/control/video2') {
+    sendJson(response, 200, await controls.video2());
+    return;
+  }
+
+  if (path === '/api/control/mode') {
+    if (!isListenMode(payload.mode)) {
+      sendJson(response, 400, { error: 'Mode inconnu' });
+      return;
+    }
+    sendJson(response, 200, await controls.mode(payload.mode));
+    return;
+  }
+
+  if (path === '/api/control/level') {
+    const direction = payload.direction === 'down' || payload.direction === 'up' ? payload.direction : null;
+    if (!isLevelParam(payload.parameter) || !direction) {
+      sendJson(response, 400, { error: 'Réglage inconnu' });
+      return;
+    }
+    sendJson(response, 200, await controls.level(payload.parameter, direction));
     return;
   }
 

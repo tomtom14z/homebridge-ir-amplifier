@@ -62,12 +62,23 @@ export class OCRController {
     return this.camera.captureImmediate(this.camera.volumeSnapshotPath());
   }
 
+  captureGuideFrame(): Promise<{ path: string; finishedAt: number } | null> {
+    if (!this.camera) {
+      return Promise.resolve(null);
+    }
+    return this.camera.captureImmediate(this.camera.guideSnapshotPath());
+  }
+
   snapshotPath(): string | null {
     return this.camera?.lastSnapshotPath() ?? null;
   }
 
   volumeSnapshotPath(): string | null {
     return this.camera?.volumeSnapshotPath() ?? null;
+  }
+
+  guideSnapshotPath(): string | null {
+    return this.camera?.guideSnapshotPath() ?? null;
   }
 
   private cropFile(): string | null {

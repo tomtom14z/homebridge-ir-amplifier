@@ -119,6 +119,26 @@
               "enter": {
                 "title": "Enter",
                 "type": "string"
+              },
+              "soundField": {
+                "title": "Sound Field",
+                "type": "string",
+                "description": "Fait défiler les champs sonores. L'écran de contrôle s'arrête sur le libellé lu."
+              },
+              "inputNext": {
+                "title": "Input",
+                "type": "string",
+                "description": "Entrée suivante. Sert à rejoindre VIDEO 2."
+              },
+              "setup": {
+                "title": "Setup",
+                "type": "string",
+                "description": "Menu DVD sur le téléviseur. Non utilisé par l'écran de contrôle."
+              },
+              "clear": {
+                "title": "Clear",
+                "type": "string",
+                "description": "Non utilisé par l'écran de contrôle."
               }
             },
             "required": ["power", "source", "volumeUp", "volumeDown"]
@@ -224,7 +244,7 @@
                 "title": "Page web",
                 "type": "boolean",
                 "default": true,
-                "description": "Ouvre une page sur le réseau local pour cadrer la photo et envoyer volume, source et power."
+                "description": "Ouvre une page pour cadrer la photo, et une page /controle pour VIDEO 2, le mode d'écoute et les niveaux d'enceintes."
               },
               "port": {
                 "title": "Port",
