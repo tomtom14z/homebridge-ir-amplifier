@@ -199,25 +199,57 @@ log "🎛️ Select 'Home Cinema' in VIERA Link and test volume/power!"
 # (« events were lost ») pendant que le switch coupe l'entrée ~1 s / 10 s.
 # from / tv_power restent dans cette boucle : le pwr-state est sur la ligne suivante.
 #
-# Musique sans écran : la télécommande TV met seulement la TV en veille, l'Apple TV
-# continue de jouer via l'extracteur Toslink. L'ampli ne suit cette veille.
-# La télécommande Apple envoie le Standby et le power-off de la TV en même temps :
-# là, l'ampli s'éteint.
+# L'ampli ne s'éteint que si la TV et l'Apple TV sont toutes les deux en veille.
+# - Télécommande TV : seule la TV s'éteint, l'Apple TV continue (musique sans écran).
+# - Apple TV qui s'endort seule pendant que la TV reste allumée sur une autre source :
+#   l'ampli reste allumé.
+# - Télécommande Apple, ou Apple TV qui s'éteint après la TV : les deux sont en veille,
+#   l'ampli s'éteint.
 from=""
 tv_power=""
+playback_power=""
 playback_off=0
+playback_kept=0
 
-amp_off_from_appletv() {
+note_playback_on() {
+    playback_power=on
+    playback_kept=0
+}
+
+amp_off_both() {
     if [ "$playback_off" = 1 ]; then
         return
     fi
     playback_off=1
-    tv_power=standby
+    playback_kept=0
     log "🛑 $1"
     notify_homebridge "power" "standby"
 }
 
-tv_standby_keep_amp() {
+note_playback_off() {
+    local why="$1"
+    playback_power=standby
+    if [ "$tv_power" = standby ]; then
+        amp_off_both "TV et Apple TV en veille — ampli off"
+        return
+    fi
+    if [ "$playback_kept" = 1 ]; then
+        return
+    fi
+    playback_kept=1
+    if [ "$tv_power" = on ]; then
+        log "🛑 Apple TV veille (${why}) — TV allumée, ampli inchangé"
+    else
+        log "🛑 Apple TV veille (${why}) — état TV inconnu, ampli inchangé"
+    fi
+}
+
+note_tv_standby() {
+    if [ "$playback_power" = standby ]; then
+        tv_power=standby
+        amp_off_both "TV et Apple TV en veille — ampli off"
+        return
+    fi
     if [ "$tv_power" = standby ]; then
         return
     fi
@@ -225,16 +257,28 @@ tv_standby_keep_amp() {
     log "🛑 TV veille (${from:-inconnu}) — ampli inchangé"
 }
 
+note_tv_on() {
+    if [ "$tv_power" = on ]; then
+        return
+    fi
+    tv_power=on
+    playback_off=0
+    log "🔋 TV allumée"
+    notify_homebridge "power" "on"
+}
+
 cec-follower -d /dev/cec0 -v -w -m -s | while IFS= read -r line; do
     [[ -z "$line" ]] && continue
     low="${line,,}"
 
-    case "$low" in
-        *"tv to all"*|*"tv to audio system"*)
-            from=tv
-            ;;
+    # L'émetteur est avant la flèche. « TV (0) » dans la destination ne compte pas.
+    sender="${low%%->*}"
+    case "$sender" in
         *"playback device"*)
             from=playback
+            ;;
+        *"tv (0)"*|*"tv to all"*|*"tv to audio system"*|*"tv to broadcast"*)
+            from=tv
             ;;
     esac
 
@@ -252,40 +296,45 @@ cec-follower -d /dev/cec0 -v -w -m -s | while IFS= read -r line; do
             notify_homebridge "mute" "toggle"
             ;;
         *"ui-cmd: power-on"*)
+            if [ "$from" = playback ]; then
+                note_playback_on
+            else
+                tv_power=on
+            fi
             playback_off=0
             log "🔋 POWER ON"
             notify_homebridge "power" "on"
             ;;
         *"ui-cmd: power-off"*)
             if [ "$from" = playback ]; then
-                amp_off_from_appletv "Apple TV power off — ampli off"
+                note_playback_off "commande"
             else
-                tv_standby_keep_amp
+                note_tv_standby
             fi
             ;;
         *"standby"*"0x36"*)
             if [ "$from" = playback ]; then
-                amp_off_from_appletv "Apple TV veille — ampli off"
+                note_playback_off "commande"
             else
-                tv_standby_keep_amp
+                note_tv_standby
             fi
             ;;
         *"pwr-state: standby ("*|*"in transition on to standby"*)
             if [ "$from" = playback ]; then
-                amp_off_from_appletv "Apple TV veille — ampli off"
+                note_playback_off "état"
             elif [ "$from" = tv ]; then
-                tv_standby_keep_amp
+                note_tv_standby
             fi
             ;;
-        *"pwr-state: on ("*|*"in transition standby to on"*|*"active_source"*|*"set_stream_path"*|*"system_audio_mode_request"*)
+        *"pwr-state: on ("*|*"in transition standby to on"*|*"active_source"*|*"set_stream_path"*|*"system_audio_mode_request"*|*"image-view-on"*|*"image view on"*)
             # La Samsung ne broadcast pas « power on » avec sa télécommande.
-            # Après une veille, une reprise de source TV suffit. L'Apple TV est ignorée.
+            # Après une veille, une reprise de source TV suffit.
+            if [ "$from" = playback ]; then
+                note_playback_on
+                continue
+            fi
             [ "$from" = tv ] || continue
-            [ "$tv_power" = on ] && continue
-            tv_power=on
-            playback_off=0
-            log "🔋 TV allumée"
-            notify_homebridge "power" "on"
+            note_tv_on
             ;;
         *"request_arc_initiation"*|*"request-arc-initiation"*)
             log "⛔ ARC ignoré"
