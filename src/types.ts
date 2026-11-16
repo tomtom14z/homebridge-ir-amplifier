@@ -27,12 +27,22 @@ export interface GpioIrConfig {
 
 export type CameraBackend = 'http' | 'rpicam';
 
+export interface CropPoint {
+  x: number;
+  y: number;
+}
+
 /** Normalized crop (0–1) on the camera sensor / frame, same as rpicam --roi. */
 export interface CameraRoi {
   x: number;
   y: number;
   width: number;
   height: number;
+  /**
+   * Free quadrilateral, fractions of the photo.
+   * Order is the upright display: top-left, top-right, bottom-right, bottom-left.
+   */
+  corners?: CropPoint[];
 }
 
 export interface IRAmplifierConfig {

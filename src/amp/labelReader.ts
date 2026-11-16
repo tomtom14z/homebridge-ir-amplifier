@@ -3,6 +3,8 @@ import { dirname, join, parse } from 'path';
 import { promisify } from 'util';
 import { Logger } from 'homebridge';
 import { createWorker, PSM } from 'tesseract.js';
+import { pythonCropArgs } from '../camera/crop';
+import { CameraRoi } from '../types';
 import { DisplayReading, parseDisplay } from './displayLabels';
 
 const execFileAsync = promisify(execFile);
@@ -19,7 +21,7 @@ function engine(): Promise<{ recognize(image: string): Promise<{ data: { text?: 
       await created.initialize('eng');
       await created.setParameters({
         tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ',
-        tessedit_pageseg_mode: PSM.SINGLE_LINE,
+        tessedit_pageseg_mode: PSM.RAW_LINE,
       });
       return created;
     })().catch((error: unknown) => {
@@ -30,11 +32,19 @@ function engine(): Promise<{ recognize(image: string): Promise<{ data: { text?: 
   return workerPromise;
 }
 
-export async function readDisplayLabels(imagePath: string, log: Logger): Promise<DisplayReading | null> {
+export async function readDisplayLabels(
+  imagePath: string,
+  log: Logger,
+  crop?: CameraRoi | null,
+): Promise<DisplayReading | null> {
   const script = join(__dirname, '..', '..', 'scripts', 'crop-display.py');
-  const dest = join(dirname(imagePath), `${parse(imagePath).name}-label.jpg`);
+  const dest = join(dirname(imagePath), `${parse(imagePath).name}-label.png`);
+  const args = [script, imagePath, dest, '--ocr'];
+  if (crop) {
+    args.push(...pythonCropArgs(crop));
+  }
   try {
-    await execFileAsync('python3', [script, imagePath, dest, '--upsample', '3'], { timeout: 8000 });
+    await execFileAsync('python3', args, { timeout: 8000 });
   } catch (error) {
     const stderr = (error as { stderr?: string }).stderr?.trim();
     log.info(`[DISPLAY] Recadrage impossible${stderr ? `: ${stderr}` : ''}`);

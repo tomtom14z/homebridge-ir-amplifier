@@ -1,9 +1,10 @@
 import { execFile } from 'child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { promisify } from 'util';
 import { Logger } from 'homebridge';
 import { CameraController } from './camera/cameraController';
+import { normalizeCrop, pythonCropArgs } from './camera/crop';
 import { CameraRoi, IRAmplifierConfig } from './types';
 
 const execFileAsync = promisify(execFile);
@@ -51,22 +52,78 @@ export class OCRController {
     if (!this.camera) {
       return Promise.resolve(null);
     }
-    return this.camera.captureImmediate();
+    return this.camera.takeFrame(this.camera.lastSnapshotPath(), Date.now());
   }
 
-  /** Photo distincte du cadrage : prise pendant que l'afficheur montre VOLUME. */
-  captureVolumeFrame(): Promise<{ path: string; finishedAt: number } | null> {
+  /**
+   * Frame taken while VOLUME is on the VFD.
+   * `after` is the earliest acceptable timestamp, just after the recall key.
+   */
+  captureVolumeFrame(after = 0): Promise<{ path: string; finishedAt: number } | null> {
     if (!this.camera) {
       return Promise.resolve(null);
     }
-    return this.camera.captureImmediate(this.camera.volumeSnapshotPath());
+    return this.camera.takeFrame(this.camera.volumeSnapshotPath(), after, 2200);
   }
 
-  captureGuideFrame(): Promise<{ path: string; finishedAt: number } | null> {
+  captureGuideFrame(after = 0): Promise<{ path: string; finishedAt: number } | null> {
     if (!this.camera) {
       return Promise.resolve(null);
     }
-    return this.camera.captureImmediate(this.camera.guideSnapshotPath());
+    return this.camera.takeFrame(this.camera.guideSnapshotPath(), after, 2200);
+  }
+
+  liveViewRunning(): boolean {
+    return this.camera?.previewActive() ?? false;
+  }
+
+  startLiveView(): void {
+    if (!this.camera) {
+      return;
+    }
+    this.camera.onFrame((frame) => {
+      void this.publishLive(frame.path);
+    });
+    this.camera.startPreview();
+  }
+
+  stopLiveView(): Promise<void> {
+    return this.camera?.stopPreview() ?? Promise.resolve();
+  }
+
+  private pendingLive: string | null = null;
+  private liveBusy = false;
+
+  private async publishLive(source: string): Promise<void> {
+    this.pendingLive = source;
+    if (this.liveBusy) {
+      return;
+    }
+    this.liveBusy = true;
+    try {
+      while (this.pendingLive) {
+        const path = this.pendingLive;
+        this.pendingLive = null;
+        const dest = this.displaySnapshotPath();
+        if (!dest) {
+          continue;
+        }
+        const crop = this.readCrop();
+        if (!crop) {
+          copyFileSync(path, dest);
+          continue;
+        }
+        await this.straightenTo(path, dest, crop);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.log.info(`[CAMERA] Afficheur continu non redressé: ${message}`);
+    } finally {
+      this.liveBusy = false;
+      if (this.pendingLive) {
+        void this.publishLive(this.pendingLive);
+      }
+    }
   }
 
   snapshotPath(): string | null {
@@ -81,6 +138,18 @@ export class OCRController {
     return this.camera?.guideSnapshotPath() ?? null;
   }
 
+  straightSnapshotPath(): string | null {
+    return this.camera?.straightSnapshotPath() ?? null;
+  }
+
+  displaySnapshotPath(): string | null {
+    return this.camera?.displaySnapshotPath() ?? null;
+  }
+
+  volumeViewSnapshotPath(): string | null {
+    return this.camera?.volumeViewSnapshotPath() ?? null;
+  }
+
   private cropFile(): string | null {
     return this.camera?.cropFilePath() ?? null;
   }
@@ -91,7 +160,7 @@ export class OCRController {
       return null;
     }
     try {
-      return parseCrop(JSON.parse(readFileSync(file, 'utf8')));
+      return normalizeCrop(JSON.parse(readFileSync(file, 'utf8')));
     } catch (error) {
       this.log.warn('[CAMERA] Cadre illisible, détection automatique:', error);
       return null;
@@ -100,7 +169,7 @@ export class OCRController {
 
   writeCrop(crop: CameraRoi): void {
     const file = this.cropFile();
-    const valid = parseCrop(crop);
+    const valid = normalizeCrop(crop);
     if (!file || !valid) {
       throw new Error('Cadre hors de la photo');
     }
@@ -109,8 +178,10 @@ export class OCRController {
     writeFileSync(tmp, JSON.stringify(valid));
     renameSync(tmp, file);
     this.log.info(
-      `[CAMERA] Cadre enregistré x=${valid.x} y=${valid.y} w=${valid.width} h=${valid.height}`,
+      `[CAMERA] Cadre enregistré x=${valid.x} y=${valid.y} w=${valid.width} h=${valid.height}` +
+      (valid.corners ? ' trapèze' : ''),
     );
+    void this.refreshSavedViews();
   }
 
   clearCrop(): void {
@@ -130,7 +201,7 @@ export class OCRController {
       if (parts.length !== 4) {
         return null;
       }
-      return parseCrop({ x: parts[0], y: parts[1], width: parts[2], height: parts[3] });
+      return normalizeCrop({ x: parts[0], y: parts[1], width: parts[2], height: parts[3] });
     } catch (error) {
       const stderr = (error as { stderr?: string }).stderr?.trim();
       this.log.info(`[CAMERA] Pas de vitre détectée${stderr ? `: ${stderr}` : ''}`);
@@ -142,7 +213,7 @@ export class OCRController {
     const box = crop === undefined ? this.readCrop() : crop;
     const args = [this.readerScript(), imagePath];
     if (box) {
-      args.push('--crop', String(box.x), String(box.y), String(box.width), String(box.height));
+      args.push(...pythonCropArgs(box));
     }
     try {
       const { stdout } = await execFileAsync('python3', args, { timeout: 4000 });
@@ -160,6 +231,58 @@ export class OCRController {
 
   private readerScript(): string {
     return join(__dirname, '..', 'scripts', 'read-display-volume.py');
+  }
+
+  /** Writes the upright display from the current framing photo. */
+  async previewStraight(crop: CameraRoi): Promise<void> {
+    const source = this.snapshotPath();
+    const dest = this.straightSnapshotPath();
+    if (!source || !dest) {
+      throw new Error('Pas encore de photo');
+    }
+    await this.straightenTo(source, dest, crop);
+  }
+
+  /** Upright color image of one frame, using the saved crop unless one is passed. */
+  async straightenTo(source: string, dest: string, crop?: CameraRoi | null): Promise<void> {
+    const box = crop === undefined ? this.readCrop() : crop;
+    if (!box) {
+      throw new Error('Pas de cadre');
+    }
+    if (!existsSync(source)) {
+      throw new Error('Pas encore de photo');
+    }
+    const script = join(__dirname, '..', 'scripts', 'crop-display.py');
+    mkdirSync(dirname(dest), { recursive: true });
+    try {
+      await execFileAsync('python3', [script, source, dest, ...pythonCropArgs(box)], { timeout: 8000 });
+    } catch (error) {
+      const stderr = (error as { stderr?: string }).stderr?.trim();
+      throw new Error(stderr || 'Redressement impossible');
+    }
+  }
+
+  /** Rebuilds the upright views of the last guide and volume photos. */
+  async refreshSavedViews(): Promise<void> {
+    const crop = this.readCrop();
+    if (!crop) {
+      return;
+    }
+    const pairs: Array<[string | null, string | null]> = [
+      [this.guideSnapshotPath(), this.displaySnapshotPath()],
+      [this.volumeSnapshotPath(), this.volumeViewSnapshotPath()],
+    ];
+    for (const [source, dest] of pairs) {
+      if (!source || !dest || !existsSync(source)) {
+        continue;
+      }
+      try {
+        await this.straightenTo(source, dest, crop);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.log.info(`[CAMERA] Aperçu non redressé: ${message}`);
+      }
+    }
   }
 
   /**
@@ -349,32 +472,3 @@ export class OCRController {
   }
 }
 
-function parseCrop(value: unknown): CameraRoi | null {
-  if (!value || typeof value !== 'object') {
-    return null;
-  }
-  const box = value as Partial<CameraRoi>;
-  const x = Number(box.x);
-  const y = Number(box.y);
-  const width = Number(box.width);
-  const height = Number(box.height);
-  if (![x, y, width, height].every(number => Number.isFinite(number))) {
-    return null;
-  }
-  if (width < 0.02 || height < 0.02 || width > 1 || height > 1) {
-    return null;
-  }
-  if (x < 0 || y < 0 || x + width > 1.001 || y + height > 1.001) {
-    return null;
-  }
-  return {
-    x: roundCrop(x),
-    y: roundCrop(y),
-    width: roundCrop(width),
-    height: roundCrop(height),
-  };
-}
-
-function roundCrop(value: number): number {
-  return Math.round(value * 10000) / 10000;
-}

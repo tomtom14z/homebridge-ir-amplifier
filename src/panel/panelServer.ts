@@ -2,6 +2,7 @@ import { createServer, IncomingMessage, ServerResponse } from 'http';
 import { existsSync, readFileSync } from 'fs';
 import { networkInterfaces } from 'os';
 import { Logger } from 'homebridge';
+import { normalizeCrop } from '../camera/crop';
 import { CameraRoi } from '../types';
 import { isLevelParam, isListenMode } from '../amp/guide';
 import { PANEL_HTML } from './panelPage';
@@ -25,6 +26,10 @@ export interface PanelControls {
   suggestCrop: (imagePath: string) => Promise<CameraRoi | null>;
   volumeSnapshotPath: () => string | null;
   guideSnapshotPath: () => string | null;
+  straightSnapshotPath: () => string | null;
+  displaySnapshotPath: () => string | null;
+  volumeViewSnapshotPath: () => string | null;
+  previewStraight: (crop: CameraRoi) => Promise<void>;
   readDigit: (crop: CameraRoi) => Promise<{ volume: number | null; reason?: string }>;
   readDisplay: () => Promise<PanelSnapshot>;
   video2: () => Promise<PanelSnapshot>;
@@ -33,6 +38,9 @@ export interface PanelControls {
   volume: (direction: 'up' | 'down') => Promise<void>;
   source: () => Promise<void>;
   power: () => Promise<void>;
+  liveView: () => boolean;
+  setLiveView: (enabled: boolean) => Promise<void>;
+  key: (command: PanelKey) => Promise<void>;
   status: () => { volume: number; power: boolean };
 }
 
@@ -77,12 +85,18 @@ async function handle(
     return;
   }
 
-  if (method === 'GET' && (path === '/photo.jpg' || path === '/volume.jpg' || path === '/guide.jpg')) {
+  if (method === 'GET' && (path === '/photo.jpg' || path === '/volume.jpg' || path === '/volume-view.jpg' || path === '/guide.jpg' || path === '/display.jpg' || path === '/straight.jpg')) {
     const photo = path === '/volume.jpg'
       ? controls.volumeSnapshotPath()
-      : path === '/guide.jpg'
-        ? controls.guideSnapshotPath()
-        : controls.snapshotPath();
+      : path === '/volume-view.jpg'
+        ? controls.volumeViewSnapshotPath()
+        : path === '/guide.jpg'
+          ? controls.guideSnapshotPath()
+          : path === '/display.jpg'
+            ? controls.displaySnapshotPath()
+            : path === '/straight.jpg'
+              ? controls.straightSnapshotPath()
+              : controls.snapshotPath();
     if (!photo || !existsSync(photo)) {
       sendJson(response, 404, { error: 'Pas encore de photo' });
       return;
@@ -93,7 +107,7 @@ async function handle(
   }
 
   if (method === 'GET' && path === '/api/state') {
-    sendJson(response, 200, { ...controls.status(), crop: controls.readCrop() });
+    sendJson(response, 200, { ...controls.status(), crop: controls.readCrop(), live: controls.liveView() });
     return;
   }
 
@@ -143,6 +157,17 @@ async function handle(
     return;
   }
 
+  if (path === '/api/preview') {
+    const crop = asCrop(payload);
+    if (!crop) {
+      sendJson(response, 400, { error: 'Cadre hors de la photo' });
+      return;
+    }
+    await controls.previewStraight(crop);
+    sendJson(response, 200, { ok: true });
+    return;
+  }
+
   if (path === '/api/crop') {
     const crop = asCrop(payload);
     if (!crop) {
@@ -162,6 +187,27 @@ async function handle(
     }
     const result = await controls.readDigit(crop);
     sendJson(response, 200, result);
+    return;
+  }
+
+  if (path === '/api/live') {
+    const enabled = payload.enabled === true;
+    if (payload.enabled !== true && payload.enabled !== false) {
+      sendJson(response, 400, { error: 'Direct mal indiqué' });
+      return;
+    }
+    await controls.setLiveView(enabled);
+    sendJson(response, 200, { ok: true, enabled: controls.liveView() });
+    return;
+  }
+
+  if (path === '/api/key') {
+    if (!isPanelKey(payload.command)) {
+      sendJson(response, 400, { error: 'Touche inconnue' });
+      return;
+    }
+    await controls.key(payload.command);
+    sendJson(response, 200, { ok: true, ...controls.status(), live: controls.liveView() });
     return;
   }
 
@@ -220,18 +266,16 @@ async function handle(
   sendJson(response, 404, { error: 'Introuvable' });
 }
 
+const PANEL_KEYS = ['menu', 'up', 'down', 'left', 'right', 'soundField', 'inputNext', 'setup', 'clear'] as const;
+
+export type PanelKey = typeof PANEL_KEYS[number];
+
+function isPanelKey(value: unknown): value is PanelKey {
+  return typeof value === 'string' && (PANEL_KEYS as readonly string[]).includes(value);
+}
+
 function asCrop(value: Record<string, unknown>): CameraRoi | null {
-  const x = Number(value.x);
-  const y = Number(value.y);
-  const width = Number(value.width);
-  const height = Number(value.height);
-  if (![x, y, width, height].every(number => Number.isFinite(number))) {
-    return null;
-  }
-  if (width < 0.02 || height < 0.02 || x < 0 || y < 0 || x + width > 1.001 || y + height > 1.001) {
-    return null;
-  }
-  return { x, y, width, height };
+  return normalizeCrop(value);
 }
 
 function readBody(request: IncomingMessage): Promise<string> {

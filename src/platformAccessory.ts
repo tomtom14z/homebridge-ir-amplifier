@@ -11,7 +11,7 @@ import {
 } from './config/powerOn';
 import { writeCecAudioStatus } from './cec/audioStatus';
 import { IRAmplifierConfig } from './types';
-import { startControlPanel, PanelSnapshot } from './panel/panelServer';
+import { PanelSnapshot, startControlPanel } from './panel/panelServer';
 import { readDisplayLabels } from './amp/labelReader';
 import { DisplayReading } from './amp/displayLabels';
 import { Goal, GuideKey, runGuide } from './amp/guide';
@@ -92,6 +92,9 @@ export class IRAmplifierAccessory {
     this.initializeMonitoring();
     this.initializeCECCallbacks();
     this.startControlPanel();
+    this.api.on('shutdown', () => {
+      void this.ocrController.stopLiveView();
+    });
   }
 
   private log: Logger;
@@ -662,6 +665,7 @@ export class IRAmplifierAccessory {
       return;
     }
     const port = this.pluginConfig.panel?.port ?? 8787;
+    void this.ocrController.refreshSavedViews();
     startControlPanel({
       port,
       log: this.log,
@@ -672,7 +676,11 @@ export class IRAmplifierAccessory {
       suggestCrop: (imagePath) => this.ocrController.suggestCrop(imagePath),
       volumeSnapshotPath: () => this.ocrController.volumeSnapshotPath(),
       guideSnapshotPath: () => this.ocrController.guideSnapshotPath(),
-      readDigit: (crop) => this.enqueueIr(async () => {
+      straightSnapshotPath: () => this.ocrController.straightSnapshotPath(),
+      displaySnapshotPath: () => this.ocrController.displaySnapshotPath(),
+      volumeViewSnapshotPath: () => this.ocrController.volumeViewSnapshotPath(),
+      previewStraight: (crop) => this.ocrController.previewStraight(crop),
+      readDigit: (crop) => this.enqueueIr(() => this.withoutLive(async () => {
         this.log.info('[PANEL] Lecture : une impulsion pour afficher le volume');
         const shot = this.ocrController.captureVolumeFrame();
         await new Promise(resolve => setTimeout(resolve, 900));
@@ -689,11 +697,18 @@ export class IRAmplifierAccessory {
           return { volume: null, reason: 'Photo trop tôt, le volume n’était pas encore affiché' };
         }
         const volume = await this.ocrController.readDisplayedVolume(frame.path, crop);
+        const view = this.ocrController.volumeViewSnapshotPath();
+        if (view) {
+          await this.ocrController.straightenTo(frame.path, view, crop).catch((error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error);
+            this.log.info(`[PANEL] Volume non redressé: ${message}`);
+          });
+        }
         return {
           volume,
           reason: volume === null ? 'VOLUME affiché, chiffre illisible' : undefined,
         };
-      }),
+      })),
       volume: (direction) => this.enqueueIr(() => (
         direction === 'up' ? this.handleCECVolumeUp() : this.handleCECVolumeDown()
       )),
@@ -712,7 +727,24 @@ export class IRAmplifierAccessory {
         volume: this.state.getEstimatedVolume(),
         power: this.state.isOn(),
       }),
-      readDisplay: () => this.enqueueIr(async () => {
+      liveView: () => this.ocrController.liveViewRunning(),
+      setLiveView: (enabled) => this.enqueueIr(async () => {
+        if (enabled) {
+          this.ocrController.startLiveView();
+          this.log.info('[CAMERA] Direct demandé');
+        } else {
+          await this.ocrController.stopLiveView();
+          this.log.info('[CAMERA] Direct arrêté');
+        }
+      }),
+      key: (command) => this.enqueueIr(async () => {
+        const sent = await this.ir.send(command);
+        if (!sent) {
+          throw new Error('Touche non envoyée');
+        }
+        this.log.info(`[PANEL] ${command}`);
+      }),
+      readDisplay: () => this.enqueueIr(() => this.withoutLive(async () => {
         const reading = await this.readGuideDisplay();
         const recognized = !!reading && reading.labels.length > 0;
         return this.panelSnapshot(
@@ -720,15 +752,30 @@ export class IRAmplifierAccessory {
           recognized ? 'Afficheur lu.' : 'Afficheur non reconnu.',
           reading,
         );
-      }),
-      video2: () => this.enqueueIr(() => this.runGuideGoal({ kind: 'video2' })),
-      mode: (mode) => this.enqueueIr(() => this.runGuideGoal({ kind: 'mode', mode })),
-      level: (parameter, direction) => this.enqueueIr(() => this.runGuideGoal({
+      })),
+      video2: () => this.enqueueIr(() => this.withoutLive(() => this.runGuideGoal({ kind: 'video2' }))),
+      mode: (mode) => this.enqueueIr(() => this.withoutLive(() => this.runGuideGoal({ kind: 'mode', mode }))),
+      level: (parameter, direction) => this.enqueueIr(() => this.withoutLive(() => this.runGuideGoal({
         kind: 'level',
         parameter,
         direction,
-      })),
+      }))),
     });
+  }
+
+  /** Frees the camera for a one-shot still, then restores the direct if it was on. */
+  private async withoutLive<T>(task: () => Promise<T>): Promise<T> {
+    const resume = this.ocrController.liveViewRunning();
+    if (resume) {
+      await this.ocrController.stopLiveView();
+    }
+    try {
+      return await task();
+    } finally {
+      if (resume) {
+        this.ocrController.startLiveView();
+      }
+    }
   }
 
   private panelSnapshot(ok: boolean, message: string, reading: DisplayReading | null): PanelSnapshot {
@@ -747,7 +794,17 @@ export class IRAmplifierAccessory {
       if (!frame) {
         return null;
       }
-      return await readDisplayLabels(frame.path, this.log);
+      const crop = this.ocrController.readCrop();
+      const dest = this.ocrController.displaySnapshotPath();
+      const view = dest
+        ? this.ocrController.straightenTo(frame.path, dest, crop).catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          this.log.info(`[GUIDE] Afficheur non redressé: ${message}`);
+        })
+        : Promise.resolve();
+      const reading = await readDisplayLabels(frame.path, this.log, crop);
+      await view;
+      return reading;
     } catch (error) {
       this.log.error('[GUIDE] Lecture impossible:', error);
       return null;

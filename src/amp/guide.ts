@@ -89,9 +89,10 @@ export function isLevelParam(value: unknown): value is LevelParam {
 export function nextGuideStep(goal: Goal, reading: DisplayReading | null, state: GuideState): GuideStep {
   if (!reading || reading.labels.length === 0) {
     const sent = Object.values(state.counts).some(count => (count ?? 0) > 0);
+    const seen = reading?.raw ? ` Lu : ${reading.raw}.` : '';
     return stop(sent
-      ? 'Afficheur non reconnu. Séquence arrêtée.'
-      : 'Afficheur non reconnu. Aucune touche envoyée.');
+      ? `Afficheur non reconnu.${seen} Séquence arrêtée.`
+      : `Afficheur non reconnu.${seen} Aucune touche envoyée.`);
   }
 
   if (goal.kind === 'video2') {

@@ -51,14 +51,42 @@ export const CONTROL_HTML = `<!DOCTYPE html>
   </div>
   <p id="readout"></p>
   <img id="guide" alt="Afficheur" hidden>
+  <div class="row">
+    <button id="live" class="primary" type="button">Démarrer le direct</button>
+  </div>
+  <p>Environ une photo par seconde, déjà redressée, sans reconnaissance. À lancer seulement pour se balader dans les menus avec les touches ci-dessous.</p>
   <p id="status"></p>
+
+  <section>
+    <h2>Télécommande</h2>
+    <div class="row">
+      <button type="button" data-key="inputNext">Input</button>
+      <button type="button" data-key="soundField">Sound Field</button>
+    </div>
+    <div class="row">
+      <button type="button" data-key="up">Haut</button>
+    </div>
+    <div class="row">
+      <button type="button" data-key="left">Gauche</button>
+      <button type="button" data-key="menu">AMP MENU</button>
+      <button type="button" data-key="right">Droite</button>
+    </div>
+    <div class="row">
+      <button type="button" data-key="down">Bas</button>
+    </div>
+    <div class="row">
+      <button type="button" data-key="setup">Setup</button>
+      <button type="button" data-key="clear">Clear</button>
+    </div>
+    <p>Une touche à la fois. Avec le direct, on voit si l’afficheur a suivi.</p>
+  </section>
 
   <section>
     <h2>Lecture</h2>
     <div class="row">
       <button id="read" class="primary" type="button">Lire l’afficheur</button>
     </div>
-    <p>Cette lecture n’envoie aucune touche. Les actions suivantes s’arrêtent dès que l’afficheur ne confirme plus l’écran attendu.</p>
+    <p>Cette lecture n’envoie aucune touche. VIDEO 2, Film et les enceintes relisent l’afficheur entre chaque touche : c’est plus lent. Pour vérifier à l’œil, lance le direct et utilise la télécommande.</p>
   </section>
 
   <section>
@@ -124,7 +152,11 @@ const NAMES = {
 const FIELDS = ['auto','nsurround','csex-a','csex-b','csex-c','hall','jazz','concert','game','stereo'];
 const SOURCES = ['video2','video1','dvd','tuner'];
 const status = document.getElementById('status');
+const shot = document.getElementById('guide');
 let busy = false;
+let live = false;
+let liveTimer = null;
+let shotUrl = '';
 
 function setStatus(text) { status.textContent = text; }
 
@@ -146,10 +178,11 @@ function show(data) {
     ['movie','music','stereo'].forEach(function (id) {
       document.getElementById(id).disabled = blocked;
     });
-    const shot = document.getElementById('guide');
-    shot.hidden = false;
-    shot.src = '/guide.jpg?t=' + Date.now();
   }
+  if ('reading' in data && !live) {
+    refreshShot();
+  }
+  if (typeof data.live === 'boolean') setLive(data.live);
   if (data.volume !== undefined) {
     document.getElementById('level').textContent = data.volume + (data.power ? ' · allumé' : ' · arrêté');
   }
@@ -181,6 +214,56 @@ async function run(path, body, label) {
   }
 }
 
+function setLive(on) {
+  live = on;
+  const button = document.getElementById('live');
+  button.textContent = on ? 'Arrêter le direct' : 'Démarrer le direct';
+  button.className = on ? '' : 'primary';
+  if (liveTimer) clearInterval(liveTimer);
+  liveTimer = null;
+  if (!on) return;
+  refreshShot();
+  liveTimer = setInterval(refreshShot, 800);
+}
+
+async function refreshShot() {
+  try {
+    const response = await fetch('/display.jpg?t=' + Date.now(), { cache: 'no-store' });
+    if (!response.ok) return;
+    const blob = await response.blob();
+    if (!blob.size) return;
+    const url = URL.createObjectURL(blob);
+    const next = new Image();
+    next.onload = function () {
+      shot.src = url;
+      shot.hidden = false;
+      if (shotUrl) URL.revokeObjectURL(shotUrl);
+      shotUrl = url;
+    };
+    next.src = url;
+  } catch (error) {
+    // keep the previous frame
+  }
+}
+
+document.getElementById('live').onclick = async function () {
+  if (busy) return;
+  setStatus(live ? 'Arrêt du direct…' : 'Démarrage du direct…');
+  try {
+    const data = await api('/api/live', { enabled: !live });
+    setLive(!!data.enabled);
+    setStatus(data.enabled ? 'Direct en cours' : 'Direct arrêté');
+  } catch (error) {
+    setStatus(error.message);
+  }
+};
+
+document.querySelectorAll('[data-key]').forEach(function (button) {
+  button.onclick = function () {
+    run('/api/key', { command: button.getAttribute('data-key') }, button.textContent.trim());
+  };
+});
+
 document.getElementById('read').onclick = function () { run('/api/control/read', {}, 'Lecture'); };
 document.getElementById('down').onclick = function () { run('/api/volume', { direction: 'down' }, 'Volume −'); };
 document.getElementById('up').onclick = function () { run('/api/volume', { direction: 'up' }, 'Volume +'); };
@@ -199,6 +282,8 @@ document.querySelectorAll('[data-level]').forEach(function (button) {
 
 api('/api/state').then(function (state) {
   document.getElementById('level').textContent = state.volume + (state.power ? ' · allumé' : ' · arrêté');
+  setLive(!!state.live);
+  if (!state.live) refreshShot();
 }).catch(function (error) { setStatus(error.message); });
 </script>
 </body>

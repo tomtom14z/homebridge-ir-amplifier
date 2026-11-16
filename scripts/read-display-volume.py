@@ -7,9 +7,13 @@ frame is not a volume screen (VIDEO 2, power-off, unreadable).
 """
 
 import argparse
+import os
 import sys
 
 from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from display_geometry import straighten_fractions
 
 # 8x12 bitmaps taken from the real VFD (9 and 2) and the same stroke style.
 DIGITS = {
@@ -357,8 +361,13 @@ def classify(cells):
     return best_name
 
 
-def read_volume(image, crop_box=None):
-    crop = crop_fractions(image, *crop_box) if crop_box is not None else display_crop(image)
+def read_volume(image, crop_box=None, corners=None):
+    if corners is not None:
+        crop = straighten_fractions(image, corners)
+    elif crop_box is not None:
+        crop = crop_fractions(image, *crop_box)
+    else:
+        crop = display_crop(image)
     if crop is None:
         return None
     found = text_glyphs(crop)
@@ -396,6 +405,7 @@ def main():
     parser.add_argument("image")
     parser.add_argument("--suggest", action="store_true")
     parser.add_argument("--crop", nargs=4, type=float, metavar=("X", "Y", "W", "H"))
+    parser.add_argument("--corners", nargs=8, type=float)
     args = parser.parse_args()
     image = Image.open(args.image)
     if args.suggest:
@@ -406,7 +416,11 @@ def main():
         frame_w, frame_h = image.size
         print(f"{x0 / frame_w:.4f} {y0 / frame_h:.4f} {(x1 - x0) / frame_w:.4f} {(y1 - y0) / frame_h:.4f}")
         return 0
-    value = read_volume(image, tuple(args.crop) if args.crop is not None else None)
+    value = read_volume(
+        image,
+        tuple(args.crop) if args.crop is not None else None,
+        args.corners,
+    )
     if value is None:
         return 1
     print(value)
