@@ -1061,8 +1061,8 @@ export class IRAmplifierAccessory {
       this.log.info('handlePowerOnWithEnhancements: TP-Link power check is ENABLED');
       this.log.info('Checking TP-Link plug power state...');
       
-      // Vérifier l'état actuel avant d'appeler ensurePlugIsOn
-      const currentState = await this.tplinkController.getInUseState();
+      // Le délai ne concerne que la prise, pas la consommation de l'ampli.
+      const plugWasOn = await this.tplinkController.getPowerState();
       const plugReady = await this.tplinkController.ensurePlugIsOn();
       
       if (!plugReady) {
@@ -1071,7 +1071,7 @@ export class IRAmplifierAccessory {
       }
       
       // Attendre le délai configuré SEULEMENT si la prise était OFF et a été allumée
-      if (!currentState) {
+      if (!plugWasOn) {
         const delay = getTPLinkPowerOnDelay(this.pluginConfig);
         this.log.info(`TP-Link plug was OFF and turned ON - waiting ${delay} seconds for stabilization...`);
         await new Promise(resolve => setTimeout(resolve, delay * 1000));

@@ -4,59 +4,104 @@ import { Client } from 'tplink-smarthome-api';
 export class TPLinkController {
   private client: Client;
   private device: any;
+  private initPromise: Promise<boolean> | null = null;
+  private retryTimer: NodeJS.Timeout | null = null;
+  private readonly retryMs = 10000;
 
   constructor(
     private log: Logger,
     private config: any,
   ) {
     this.client = new Client();
-    this.initializeDevice();
+    void this.initializeDevice();
   }
 
-  private async initializeDevice() {
+  private scheduleRetry() {
+    if (this.retryTimer || this.device) {
+      return;
+    }
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.initializeDevice();
+    }, this.retryMs);
+  }
+
+  private markDisconnected(error: unknown) {
+    this.device = undefined;
+    this.log.error('TP-Link device unreachable, retrying connection:', error);
+    this.scheduleRetry();
+  }
+
+  private async ensureDevice(): Promise<boolean> {
+    if (this.device) {
+      return true;
+    }
+    return this.initializeDevice();
+  }
+
+  private async initializeDevice(): Promise<boolean> {
+    if (this.device) {
+      return true;
+    }
+    if (this.initPromise) {
+      return this.initPromise;
+    }
+    this.initPromise = this.connectDevice().finally(() => {
+      this.initPromise = null;
+    });
+    return this.initPromise;
+  }
+
+  private async connectDevice(): Promise<boolean> {
     try {
       this.log.info('=== TP-LINK DEVICE INITIALIZATION ===');
       this.log.info('Connecting to TP-Link device at:', this.config.tplink.host);
-      
+
       this.device = await this.client.getDevice({ host: this.config.tplink.host });
-      if (this.device) {
-        this.log.info('TP-Link device found successfully!');
-        this.log.info('Device alias:', this.device.alias);
-        this.log.info('Device model:', this.device.model);
-        this.log.info('Device MAC:', this.device.mac);
-        this.log.info('Device IP:', this.device.host);
-        
-        // Log device capabilities
-        this.log.info('Device capabilities:', {
-          supportsEmeter: this.device.supportsEmeter,
-          model: this.device.model,
-          deviceType: this.device.deviceType
-        });
-        
-        if (this.device.supportsEmeter) {
-          this.log.info('Device supports power monitoring (HS110, etc.)');
-        } else {
-          this.log.info('Device does not support power monitoring - will use relay state');
-        }
-        
-        // Test initial connection
-        try {
-          const powerState = await this.device.getPowerState();
-          this.log.info('Initial power state test:', powerState);
-        } catch (testError) {
-          this.log.error('Failed to test initial power state:', testError);
-        }
-      } else {
+      if (!this.device) {
         this.log.error('TP-Link device not found at IP:', this.config.tplink.host);
+        this.scheduleRetry();
+        return false;
       }
+
+      this.log.info('TP-Link device found successfully!');
+      this.log.info('Device alias:', this.device.alias);
+      this.log.info('Device model:', this.device.model);
+      this.log.info('Device MAC:', this.device.mac);
+      this.log.info('Device IP:', this.device.host);
+
+      this.log.info('Device capabilities:', {
+        supportsEmeter: this.device.supportsEmeter,
+        model: this.device.model,
+        deviceType: this.device.deviceType
+      });
+
+      if (this.device.supportsEmeter) {
+        this.log.info('Device supports power monitoring (HS110, etc.)');
+      } else {
+        this.log.info('Device does not support power monitoring - will use relay state');
+      }
+
+      try {
+        const powerState = await this.device.getPowerState();
+        this.log.info('Initial power state test:', powerState);
+      } catch (testError) {
+        this.log.error('Failed to test initial power state:', testError);
+      }
+      return true;
     } catch (error) {
+      this.device = undefined;
       this.log.error('Failed to initialize TP-Link device:', error);
+      // Au démarrage le Wi-Fi peut ne pas être encore là (ENETUNREACH).
+      // Sans nouvel essai, l'allumage de la TV reste bloqué jusqu'à un redémarrage de Homebridge.
+      this.scheduleRetry();
+      return false;
     }
   }
 
   async getPowerState(): Promise<boolean> {
     try {
-      if (!this.device) {
+      if (!(await this.ensureDevice())) {
         this.log.error('TP-Link device not initialized');
         return false;
       }
@@ -65,7 +110,7 @@ export class TPLinkController {
       this.log.debug('TP-Link power state:', powerState);
       return powerState;
     } catch (error) {
-      this.log.error('Failed to get TP-Link power state:', error);
+      this.markDisconnected(error);
       return false;
     }
   }
@@ -73,7 +118,7 @@ export class TPLinkController {
   async getInUseState(): Promise<boolean> {
     this.log.debug('=== getInUseState() CALLED ===');
     try {
-      if (!this.device) {
+      if (!(await this.ensureDevice())) {
         this.log.error('TP-Link device not initialized');
         return false;
       }
@@ -152,15 +197,14 @@ export class TPLinkController {
         return powerState;
       }
     } catch (error) {
-      this.log.error('Failed to get TP-Link in use state:', error);
-      this.log.error('Error details:', error);
+      this.markDisconnected(error);
       return false;
     }
   }
 
   async getPowerConsumption(): Promise<number> {
     try {
-      if (!this.device) {
+      if (!(await this.ensureDevice())) {
         this.log.error('TP-Link device not initialized');
         return 0;
       }
@@ -174,7 +218,7 @@ export class TPLinkController {
         return 0;
       }
     } catch (error) {
-      this.log.error('Failed to get TP-Link power consumption:', error);
+      this.markDisconnected(error);
       return 0;
     }
   }
@@ -200,7 +244,7 @@ export class TPLinkController {
    */
   async ensurePlugIsOn(): Promise<boolean> {
     try {
-      if (!this.device) {
+      if (!(await this.ensureDevice())) {
         this.log.error('TP-Link device not initialized');
         return false;
       }
@@ -232,7 +276,7 @@ export class TPLinkController {
       }
 
     } catch (error) {
-      this.log.error('Error ensuring TP-Link plug is ON:', error);
+      this.markDisconnected(error);
       return false;
     }
   }

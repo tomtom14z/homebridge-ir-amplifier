@@ -1,6 +1,7 @@
 [Unit]
 Description=CEC Panasonic Ampli for Homebridge IR Amplifier
 After=network.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
